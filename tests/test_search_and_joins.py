@@ -5,13 +5,11 @@ from pathlib import Path
 import shutil
 import unittest
 
-import numpy as np
-import yaml
-
 SRC_DIR = str(Path(__file__).resolve().parents[1] / "src")
 if SRC_DIR not in __import__("sys").path:
     __import__("sys").path.insert(0, SRC_DIR)
 
+from ontology_engine import miniyaml
 from ontology_engine.compiler import compile_ontology, scaffold_ontology
 from ontology_engine.ingest import ingest_source
 from ontology_engine.profiler import profile_workspace
@@ -30,7 +28,7 @@ TEST_ROOT = Path(__file__).resolve().parents[1] / ".local" / "test-tmp" / "searc
 class _FakeEmbedder:
     model_hash = "fake-hash-v1"
 
-    def encode(self, texts: list[str]) -> np.ndarray:
+    def encode(self, texts: list[str]) -> list[list[float]]:
         out = []
         for t in texts:
             low = t.lower()
@@ -41,7 +39,7 @@ class _FakeEmbedder:
                 0.1,
             ]
             out.append(v)
-        return np.asarray(out, dtype=np.float32)
+        return out
 
 
 class TestSearchAndJoins(unittest.TestCase):
@@ -66,7 +64,7 @@ class TestSearchAndJoins(unittest.TestCase):
         yaml_path = TEST_ROOT / "ontology.yaml"
         scaffold_ontology("retail", yaml_path, base_dir=self.local_dir)
 
-        doc = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
+        doc = miniyaml.safe_load(yaml_path.read_text(encoding="utf-8"))
         for t in doc["terms"]:
             if t["id"] == "customers":
                 t["status"] = "certified"
@@ -80,7 +78,7 @@ class TestSearchAndJoins(unittest.TestCase):
                 "sql": "SELECT SUM(amount) AS revenue FROM orders WHERE status = 'Open'",
             }
         ]
-        yaml_path.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+        yaml_path.write_text(miniyaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
         compile_ontology("retail", yaml_path, base_dir=self.local_dir)
 
     def tearDown(self) -> None:

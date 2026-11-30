@@ -2,15 +2,13 @@
 from __future__ import annotations
 
 from contextlib import closing
+import datetime as dt
 import json
 from pathlib import Path
 import shutil
 import sqlite3
 import sys
 import unittest
-
-import openpyxl
-import pandas as pd
 
 SRC_DIR = str(Path(__file__).resolve().parents[1] / "src")
 if SRC_DIR not in sys.path:
@@ -27,6 +25,7 @@ from ontology_engine.store import (
     list_workspace_summaries,
     validate_workspace_slug,
 )
+from ontology_engine.xlsx_reader import write_minimal_xlsx
 
 TEST_ROOT = Path(__file__).resolve().parents[1] / ".local" / "test-tmp" / "ingest_store"
 
@@ -53,7 +52,7 @@ class TestIngestAndStore(unittest.TestCase):
         self.assertLessEqual(len(json.dumps(out)), MAX_CHARS)
 
     def test_workspace_slug_confinement(self) -> None:
-        self.assertEqual(validate_workspace_slug("c1551_demo-1"), "c1551_demo-1")
+        self.assertEqual(validate_workspace_slug("ops_demo-1"), "ops_demo-1")
         for bad in ["../escape", "BadCaps", "has space", "", "a/b"]:
             with self.assertRaises(ValueError):
                 validate_workspace_slug(bad)
@@ -83,23 +82,29 @@ class TestIngestAndStore(unittest.TestCase):
 
     def test_xlsx_title_row_detection_and_multi_format(self) -> None:
         xlsx_path = self.src_dir / "report.xlsx"
-        wb = openpyxl.Workbook()
-        ws = wb.active
-        ws.title = "Incidents 2025"
-        ws.append(["Enterprise Monthly Incident Report"])
-        ws.append(["ID", "Site Code", "Severity"])
-        ws.append([1, "001", "High"])
-        ws.append([2, "002", "Low"])
-        wb.save(xlsx_path)
-        wb.close()
+        write_minimal_xlsx(
+            xlsx_path,
+            {
+                "Incidents 2025": [
+                    ["Enterprise Monthly Incident Report"],
+                    ["ID", "Site Code", "Severity", "Event Date"],
+                    [1, "001", "High", dt.date(2025, 1, 15)],
+                    [2, "002", "Low", dt.date(2025, 2, 20)],
+                ]
+            },
+        )
 
-        pq_path = self.src_dir / "sites.parquet"
-        pd.DataFrame({"site_code": ["001", "002"], "region": ["North", "South"]}).to_parquet(pq_path)
+        jsonl_path = self.src_dir / "sites.jsonl"
+        jsonl_path.write_text(
+            '{"site_code": "001", "region": "North"}\n{"site_code": "002", "region": "South"}\n',
+            encoding="utf-8",
+        )
 
         sqlite_src = self.src_dir / "legacy.sqlite"
-        with sqlite3.connect(sqlite_src) as sconn:
-            sconn.execute("CREATE TABLE ref_codes (code TEXT, label TEXT)")
-            sconn.execute("INSERT INTO ref_codes VALUES ('High', 'P1'), ('Low', 'P3')")
+        with closing(sqlite3.connect(sqlite_src)) as sconn:
+            with sconn:
+                sconn.execute("CREATE TABLE ref_codes (code TEXT, label TEXT)")
+                sconn.execute("INSERT INTO ref_codes VALUES ('High', 'P1'), ('Low', 'P3')")
 
         res = ingest_source("multi", self.src_dir, base_dir=self.local_dir)
         self.assertTrue(res["ok"])

@@ -6,12 +6,11 @@ from pathlib import Path
 import shutil
 import unittest
 
-import yaml
-
 SRC_DIR = str(Path(__file__).resolve().parents[1] / "src")
 if SRC_DIR not in __import__("sys").path:
     __import__("sys").path.insert(0, SRC_DIR)
 
+from ontology_engine import miniyaml
 from ontology_engine.compiler import compile_ontology, export_ossie, scaffold_ontology
 from ontology_engine.ingest import ingest_source
 from ontology_engine.profiler import profile_workspace
@@ -48,7 +47,7 @@ class TestCompilerAndOssie(unittest.TestCase):
         self.assertEqual(sc1["terms_total"], 2)
 
         # Human curates: certify customers, add custom metric, then ingest a new table
-        doc = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
+        doc = miniyaml.safe_load(yaml_path.read_text(encoding="utf-8"))
         for t in doc["terms"]:
             self.assertEqual(t["status"], "draft")
             if t["id"] == "customers":
@@ -64,7 +63,7 @@ class TestCompilerAndOssie(unittest.TestCase):
                 "sql": "SELECT SUM(amount) AS total_amount FROM orders WHERE status = 'Open'",
             }
         ]
-        yaml_path.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+        yaml_path.write_text(miniyaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
 
         # Add a 3rd table and re-scaffold
         new_csv = self.src_dir / "products.csv"
@@ -74,7 +73,7 @@ class TestCompilerAndOssie(unittest.TestCase):
 
         sc2 = scaffold_ontology("biz", yaml_path, base_dir=self.local_dir)
         self.assertEqual(sc2["added_terms"], 1)
-        merged = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
+        merged = miniyaml.safe_load(yaml_path.read_text(encoding="utf-8"))
         cust_term = next(t for t in merged["terms"] if t["id"] == "customers")
         self.assertEqual(cust_term["status"], "certified")
         self.assertEqual(cust_term["description"], "Curated customer master")
@@ -91,7 +90,7 @@ class TestCompilerAndOssie(unittest.TestCase):
         compile_ontology("biz", yaml_path, base_dir=self.local_dir)
 
         # Now corrupt YAML with an unsafe/invalid metric SQL
-        bad_doc = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
+        bad_doc = miniyaml.safe_load(yaml_path.read_text(encoding="utf-8"))
         bad_doc["metrics"] = [
             {
                 "id": "bad_metric",
@@ -102,7 +101,7 @@ class TestCompilerAndOssie(unittest.TestCase):
                 "sql": "SELECT COUNT(*) FROM nonexistent_table",
             }
         ]
-        yaml_path.write_text(yaml.safe_dump(bad_doc, sort_keys=False), encoding="utf-8")
+        yaml_path.write_text(miniyaml.safe_dump(bad_doc, sort_keys=False), encoding="utf-8")
 
         with self.assertRaises(OntologyValidationError):
             compile_ontology("biz", yaml_path, base_dir=self.local_dir)

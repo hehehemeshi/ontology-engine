@@ -1,34 +1,21 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=84.2.1"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "ontology-engine"
-version = "0.1.0"
-description = "Zero-LLM, data-verified ontology compiler and guardrailed SQL FastMCP server"
+version = "0.3.0"
+description = "Pure-Python ontology compiler, Parquet/Excel/CSV/SQLite ingestor, offline vector+BM25 search, and guardrailed SQL stdio MCP server"
 readme = "README.md"
 license = { text = "Apache-2.0" }
 requires-python = ">=3.11"
 dependencies = [
-    "pyyaml",
-    "networkx",
-    "numpy",
-    "pandas",
-    "openpyxl",
-    "pyarrow",
-    "mcp",
+    "pyarrow>=26.0.1",
+    "sentence-transformers>=6.3.0",
 ]
-
-[project.optional-dependencies]
-embeddings = ["sentence-transformers"]
-dev = ["pytest"]
 
 [project.scripts]
 ontology-engine = "ontology_engine.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
-
-[tool.pytest.ini_options]
-pythonpath = ["src"]
-testpaths = ["tests"]

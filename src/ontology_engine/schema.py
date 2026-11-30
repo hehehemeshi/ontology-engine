@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import json
 from pathlib import Path
+import tomllib
 from typing import Any
 
-import yaml
+from . import miniyaml
 
 VALID_STATUSES = frozenset({"draft", "certified"})
 VALID_ROLES = frozenset({"primary_key", "foreign_key", "dimension", "measure", "timestamp"})
@@ -50,6 +52,9 @@ class RelationshipSpec:
     is_default: bool = True
     status: str = "draft"
     description: str = ""
+    confidence: float | None = None
+    evidence_summary: str = ""
+    repair_sql_hint: str = ""
 
 
 @dataclass
@@ -142,6 +147,8 @@ def parse_ontology_data(data: Any) -> OntologyDocument:
         if not isinstance(item, dict):
             raise OntologyValidationError(f"relationships[{idx}]: must be a mapping.")
         ctx = f"relationships[{idx}]"
+        raw_conf = item.get("confidence")
+        conf_val = float(raw_conf) if raw_conf is not None and str(raw_conf) != "" else None
         relationships.append(
             RelationshipSpec(
                 id=_require_str(item, "id", ctx),
@@ -153,6 +160,9 @@ def parse_ontology_data(data: Any) -> OntologyDocument:
                 is_default=bool(item.get("is_default", True)),
                 status=_opt_str(item, "status", "draft").strip(),
                 description=_opt_str(item, "description", ""),
+                confidence=conf_val,
+                evidence_summary=_opt_str(item, "evidence_summary", ""),
+                repair_sql_hint=_opt_str(item, "repair_sql_hint", ""),
             )
         )
 
@@ -184,11 +194,18 @@ def parse_ontology_data(data: Any) -> OntologyDocument:
 
 
 def parse_ontology_yaml(yaml_path: str | Path) -> OntologyDocument:
-    """Load and validate an `ontology.yaml` file from disk."""
+    """Load and validate an ontology YAML, JSON, or TOML file from disk."""
     path = Path(yaml_path)
     if not path.is_file():
         raise FileNotFoundError(f"Ontology YAML file not found: {path}")
-    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    text = path.read_text(encoding="utf-8")
+    suffix = path.suffix.lower()
+    if suffix == ".json":
+        raw = json.loads(text)
+    elif suffix == ".toml":
+        raw = tomllib.loads(text)
+    else:
+        raw = miniyaml.safe_load(text)
     return parse_ontology_data(raw)
 
 
@@ -306,6 +323,9 @@ def ontology_to_dict(doc: OntologyDocument) -> dict[str, Any]:
                 "is_default": r.is_default,
                 "status": r.status,
                 "description": r.description,
+                **({"confidence": r.confidence} if r.confidence is not None else {}),
+                **({"evidence_summary": r.evidence_summary} if r.evidence_summary else {}),
+                **({"repair_sql_hint": r.repair_sql_hint} if r.repair_sql_hint else {}),
             }
             for r in doc.relationships
         ],

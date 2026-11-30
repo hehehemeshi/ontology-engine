@@ -6,9 +6,10 @@ import datetime as dt
 import hashlib
 import json
 from pathlib import Path
+import sqlite3
 from typing import Any
 
-import yaml
+from . import miniyaml
 
 from .guardrails import extract_where_predicates, normalize_sql
 from .schema import (
@@ -18,11 +19,13 @@ from .schema import (
     OntologyValidationError,
     RelationshipSpec,
     TermSpec,
+    VALID_ROLES,
     ontology_to_dict,
     parse_ontology_yaml,
 )
 from .store import (
     SecurityBoundaryError,
+    assert_safe_path,
     connect_readonly,
     connect_rw,
     inspect_sql,
@@ -31,16 +34,7 @@ from .store import (
     workspace_db_path,
 )
 
-
-def _assert_safe_path(path: str | Path) -> Path:
-    raw = Path(path)
-    if ".." in raw.parts:
-        raise SecurityBoundaryError(f"Path traversal ('..') is disallowed: {path}")
-    abs_p = raw.absolute()
-    for anc in [abs_p, *abs_p.parents]:
-        if anc.exists() and anc.resolve() != anc:
-            raise SecurityBoundaryError(f"Symlink/junction path redirection is disallowed: {anc}")
-    return abs_p
+_assert_safe_path = assert_safe_path
 
 
 def _humanize_name(name: str) -> str:
@@ -83,6 +77,31 @@ def scaffold_ontology(
                 "SELECT * FROM _catalog_fk_candidates ORDER BY source_table, source_column, target_table, target_column"
             )
         ]
+        prior_tables: dict[str, dict[str, Any]] = {}
+        prior_cols: dict[tuple[str, str], dict[str, Any]] = {}
+        decision_map: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+        needs_repair_rows: list[dict[str, Any]] = []
+        prior_rel_summary: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+        try:
+            for r in conn.execute("SELECT * FROM _prior_tables"):
+                prior_tables[r["table_name"]] = dict(r)
+            for r in conn.execute("SELECT * FROM _prior_columns"):
+                prior_cols[(r["table_name"], r["column_name"])] = dict(r)
+            for r in conn.execute("SELECT * FROM _catalog_fk_decisions"):
+                d = dict(r)
+                k = (d["source_table"], d["source_column"], d["target_table"], d["target_column"])
+                decision_map[k] = d
+                if d["decision"] == "needs_repair":
+                    needs_repair_rows.append(d)
+            for r in conn.execute("SELECT * FROM _prior_relationships"):
+                k = (r["source_table"], r["source_column"], r["target_table"], r["target_column"])
+                cur = prior_rel_summary.setdefault(k, {"sql_join_freq": 0, "has_ddl_or_dict": False})
+                if r["prior_kind"] == "sql_join":
+                    cur["sql_join_freq"] += int(r["frequency"] or 1)
+                elif r["prior_kind"] in ("ddl_fk", "dictionary_fk"):
+                    cur["has_ddl_or_dict"] = True
+        except sqlite3.OperationalError:
+            pass
 
     existing_doc: OntologyDocument | None = None
     if out_path.is_file():
@@ -134,12 +153,18 @@ def scaffold_ontology(
         if tname in existing_term_names:
             tname = f"{tname} ({tid})"
         synonyms = sorted({fam, _humanize_name(fam), *tbls})
+        fam_descs = [prior_tables[t]["description"] for t in tbls if prior_tables.get(t, {}).get("description")]
+        term_desc = (
+            " ".join(dict.fromkeys(fam_descs))
+            if fam_descs
+            else f"Auto-scaffolded term family for tables: {', '.join(tbls)}."
+        )
         terms.append(
             TermSpec(
                 id=tid,
                 name=tname,
                 status="draft",
-                description=f"Auto-scaffolded term family for tables: {', '.join(tbls)}.",
+                description=term_desc,
                 synonyms=synonyms,
                 tables=tbls,
                 term_family=fam,
@@ -161,12 +186,16 @@ def scaffold_ontology(
         if tname in existing_term_names:
             tname = f"{tname} ({tid})"
         synonyms = sorted({tbl, orig, _humanize_name(tbl)})
+        pt = prior_tables.get(tbl, {})
+        base_desc = pt.get("description") or f"Auto-scaffolded term for table {tbl} ({t_info['row_count']} rows)."
+        if pt.get("grain_hint") and "grain:" not in base_desc.lower():
+            base_desc = f"{base_desc} (Grain: {pt['grain_hint']})"
         terms.append(
             TermSpec(
                 id=tid,
                 name=tname,
                 status="draft",
-                description=f"Auto-scaffolded term for table {tbl} ({t_info['row_count']} rows).",
+                description=base_desc,
                 synonyms=synonyms,
                 tables=[tbl],
             )
@@ -196,6 +225,17 @@ def scaffold_ontology(
                 aid = f"{tbl}.{cname}_{idx}"
                 idx += 1
             role = _infer_attribute_role(cname, c_info, fk_sources, tbl)
+            pc = prior_cols.get((tbl, cname), {})
+            rhint = str(pc.get("role_hint") or "").strip().lower()
+            if rhint in VALID_ROLES and (role not in ("foreign_key", "primary_key") or rhint == "primary_key"):
+                role = rhint
+            attr_desc_parts: list[str] = []
+            if pc.get("description"):
+                attr_desc_parts.append(str(pc["description"]).strip())
+            else:
+                attr_desc_parts.append(f"Column {tbl}.{cname} ({c_info['logical_type']}).")
+            if pc.get("enum_hint"):
+                attr_desc_parts.append(f"Values: {pc['enum_hint']}")
             orig_col = str(c_info.get("original_name") or cname)
             attributes.append(
                 AttributeSpec(
@@ -206,20 +246,37 @@ def scaffold_ontology(
                     column=cname,
                     role=role,
                     status="draft",
-                    description=f"Column {tbl}.{cname} ({c_info['logical_type']}).",
+                    description=" ".join(attr_desc_parts),
                 )
             )
             existing_attr_keys.add((tbl, cname))
             existing_attr_ids.add(aid)
             added_attrs += 1
 
-    # Pick default edge per unordered/directed table pair among newly discovered FKs
-    pair_best: dict[tuple[str, str], tuple[float, int]] = {}
+    # Pick default edge per directed table pair ranked by (sql_join_freq, has_ddl_or_dict, join_match_ratio, confidence)
+    pair_best: dict[tuple[str, str], tuple[tuple[int, int, float, float], int]] = {}
     for idx, r in enumerate(fk_rows):
         pair = (r["source_table"], r["target_table"])
-        score = float(r["join_match_ratio"])
-        if pair not in pair_best or score > pair_best[pair][0]:
-            pair_best[pair] = (score, idx)
+        key = (r["source_table"], r["source_column"], r["target_table"], r["target_column"])
+        d_row = decision_map.get(key)
+        p_row = prior_rel_summary.get(key)
+        if d_row is not None:
+            pkinds = set(json.loads(d_row.get("prior_kinds_json") or "[]"))
+            sql_freq = int(d_row.get("prior_frequency") or 0)
+            has_ddl_or_dict = 1 if ("ddl_fk" in pkinds or "dictionary_fk" in pkinds) else 0
+            conf = float(d_row.get("confidence") or 0.0)
+        elif p_row is not None:
+            sql_freq = int(p_row["sql_join_freq"])
+            has_ddl_or_dict = 1 if p_row["has_ddl_or_dict"] else 0
+            conf = float(r["containment"] or 0.0)
+        else:
+            sql_freq = 0
+            has_ddl_or_dict = 0
+            conf = float(r["containment"] or 0.0)
+
+        rank = (sql_freq, has_ddl_or_dict, float(r["join_match_ratio"] or 0.0), conf)
+        if pair not in pair_best or rank > pair_best[pair][0]:
+            pair_best[pair] = (rank, idx)
 
     existing_default_pairs = {
         (r.source_table, r.target_table) for r in relationships if r.is_default
@@ -238,6 +295,9 @@ def scaffold_ontology(
         is_def = (pair not in existing_default_pairs) and (pair_best[pair][1] == idx)
         if is_def:
             existing_default_pairs.add(pair)
+        d_row = decision_map.get(key)
+        conf_val = float(d_row["confidence"]) if d_row is not None else round(0.55 * float(r["containment"] or 0.0) + 0.15 * float(r["join_match_ratio"] or 0.0), 4)
+        ev_sum = str(d_row["evidence_summary"]) if d_row is not None else f"C={r['containment']:.0%}, M={r['join_match_ratio']:.0%}"
         relationships.append(
             RelationshipSpec(
                 id=rid,
@@ -252,6 +312,8 @@ def scaffold_ontology(
                     f"Data-confirmed join ({r['containment']:.0%} containment, "
                     f"{r['join_match_ratio']:.0%} row match)."
                 ),
+                confidence=conf_val,
+                evidence_summary=ev_sum,
             )
         )
         existing_rel_keys.add(key)
@@ -268,7 +330,7 @@ def scaffold_ontology(
     )
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(
-        yaml.safe_dump(ontology_to_dict(doc), sort_keys=False, allow_unicode=True),
+        miniyaml.safe_dump(ontology_to_dict(doc), sort_keys=False, allow_unicode=True),
         encoding="utf-8",
     )
 
@@ -283,6 +345,12 @@ def scaffold_ontology(
         "added_terms": added_terms,
         "added_attributes": added_attrs,
         "added_relationships": added_rels,
+        "needs_repair_count": len(needs_repair_rows),
+        "diagnostics_summary": (
+            f"{len(needs_repair_rows)} FK(s) flagged as needs_repair (run explain or inspect _catalog_fk_decisions)."
+            if needs_repair_rows
+            else "No broken FKs in diagnostics queue."
+        ),
     }
 
 
@@ -359,6 +427,9 @@ def compile_ontology(
                     rel.status,
                     ratio,
                     rel.description,
+                    rel.confidence,
+                    rel.evidence_summary or "",
+                    rel.repair_sql_hint or "",
                 )
             )
 
@@ -422,8 +493,8 @@ def compile_ontology(
             )
             conn.executemany(
                 """INSERT INTO _ont_relationships
-                   (id, source_table, source_column, target_table, target_column, cardinality, is_default, status, verified_join_ratio, description)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   (id, source_table, source_column, target_table, target_column, cardinality, is_default, status, verified_join_ratio, description, confidence, evidence_summary, repair_sql_hint)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 compiled_rels,
             )
             conn.executemany(
@@ -587,9 +658,9 @@ def export_ossie(
     ont_path = out_path / "ontology.yaml"
     map_path = out_path / "mapping.yaml"
 
-    sm_path.write_text(yaml.safe_dump(semantic_model, sort_keys=False, allow_unicode=True), encoding="utf-8")
-    ont_path.write_text(yaml.safe_dump(ontology_doc, sort_keys=False, allow_unicode=True), encoding="utf-8")
-    map_path.write_text(yaml.safe_dump(mapping_doc, sort_keys=False, allow_unicode=True), encoding="utf-8")
+    sm_path.write_text(miniyaml.safe_dump(semantic_model, sort_keys=False, allow_unicode=True), encoding="utf-8")
+    ont_path.write_text(miniyaml.safe_dump(ontology_doc, sort_keys=False, allow_unicode=True), encoding="utf-8")
+    map_path.write_text(miniyaml.safe_dump(mapping_doc, sort_keys=False, allow_unicode=True), encoding="utf-8")
 
     return {
         "ok": True,

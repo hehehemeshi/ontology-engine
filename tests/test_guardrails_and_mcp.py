@@ -7,12 +7,11 @@ from pathlib import Path
 import shutil
 import unittest
 
-import yaml
-
 SRC_DIR = str(Path(__file__).resolve().parents[1] / "src")
 if SRC_DIR not in __import__("sys").path:
     __import__("sys").path.insert(0, SRC_DIR)
 
+from ontology_engine import miniyaml
 from ontology_engine.cli import main as cli_main
 from ontology_engine.compiler import compile_ontology, scaffold_ontology
 from ontology_engine.guardrails import extract_where_predicates, normalize_sql, run_sql, validate_sql
@@ -54,7 +53,7 @@ class TestGuardrailsAndMcp(unittest.TestCase):
         yaml_path = TEST_ROOT / "ontology.yaml"
         scaffold_ontology("corp", yaml_path, base_dir=self.local_dir)
 
-        doc = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
+        doc = miniyaml.safe_load(yaml_path.read_text(encoding="utf-8"))
         for t in doc["terms"]:
             if t["id"] == "customers":
                 t["status"] = "certified"
@@ -68,7 +67,7 @@ class TestGuardrailsAndMcp(unittest.TestCase):
                 "sql": "SELECT SUM(amount) AS total_amount FROM orders WHERE status = 'Open'",
             }
         ]
-        yaml_path.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+        yaml_path.write_text(miniyaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
         compile_ontology("corp", yaml_path, base_dir=self.local_dir)
 
     def tearDown(self) -> None:
@@ -141,7 +140,7 @@ class TestGuardrailsAndMcp(unittest.TestCase):
         self.assertTrue(r_ret["ok"])
         self.assertEqual([m["id"] for m in r_ret["metrics_provenance"]["retrieved"]], ["open_orders_amt"])
 
-    def test_mcp_8_tools_and_session_retrieval_gate(self) -> None:
+    def test_mcp_9_tools_and_session_retrieval_gate(self) -> None:
         server = make_server(base_dir=self.local_dir)
         tools = asyncio.run(server.list_tools())
         self.assertEqual(
@@ -155,6 +154,7 @@ class TestGuardrailsAndMcp(unittest.TestCase):
                 "get_metric",
                 "validate_sql",
                 "run_sql",
+                "explain_relationships",
             },
         )
         for t in tools:

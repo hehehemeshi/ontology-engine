@@ -1,20 +1,20 @@
-"""Hybrid lexical/offline-vector search, join-graph pathfinder, and coverage checks."""
+"""Pure-stdlib hybrid BM25/trigram/offline-vector search, Dijkstra join pathfinder, and coverage checks."""
 from __future__ import annotations
 
+from array import array
 from contextlib import closing
 import hashlib
+import heapq
 import json
+import math
 import os
 from pathlib import Path
 import re
-from typing import Any
-
-import networkx as nx
-import numpy as np
+from typing import Any, Sequence
 
 from .budget import fit
 from .store import (
-    DEFAULT_LOCAL_DIR,
+    SecurityBoundaryError,
     connect_readonly,
     connect_rw,
     load_catalog,
@@ -23,9 +23,6 @@ from .store import (
     workspace_db_path,
 )
 
-SHARED_READONLY_MODEL_CACHE = Path(
-    r"D:\_PARA\Claude\projects\personal-cognitive-system-agent-pack-v0.1\.local\model-cache"
-)
 TOKEN_RE = re.compile(r"[a-z0-9]+")
 
 
@@ -37,13 +34,48 @@ def _norm_ident(text: str) -> str:
     return re.sub(r"[^a-z0-9_]+", "_", (text or "").strip().lower()).strip("_")
 
 
+def _trigrams(text: str) -> set[str]:
+    cleaned = re.sub(r"[^a-z0-9]+", " ", (text or "").lower()).strip()
+    if not cleaned:
+        return set()
+    padded = f" {cleaned} "
+    if len(padded) < 3:
+        return {padded}
+    return {padded[i : i + 3] for i in range(len(padded) - 2)}
+
+
+def _trigram_jaccard(a: str, b: str) -> float:
+    ta = _trigrams(a)
+    tb = _trigrams(b)
+    if not ta or not tb:
+        return 0.0
+    union = len(ta | tb)
+    return (len(ta & tb) / union) if union else 0.0
+
+
+def _normalize_vec(raw_vals: Sequence[float]) -> array:
+    vec = array("f", (float(x) for x in raw_vals))
+    norm = math.sqrt(math.fsum(x * x for x in vec))
+    if norm > 0.0:
+        inv = 1.0 / norm
+        for i in range(len(vec)):
+            vec[i] *= inv
+    return vec
+
+
+def _dot_vec(a: Sequence[float], b: Sequence[float]) -> float:
+    return math.fsum(float(x) * float(y) for x, y in zip(a, b))
+
+
 def _find_local_model_dir(base_dir: str | Path | None = None) -> Path | None:
     candidates: list[Path] = []
     env_cache = os.environ.get("ONTOLOGY_ENGINE_MODEL_CACHE", "").strip()
     if env_cache:
         candidates.append(Path(env_cache))
     candidates.append(resolve_local_dir(base_dir) / "model-cache")
-    candidates.append(SHARED_READONLY_MODEL_CACHE)
+    shared_cache = os.environ.get("ONTOLOGY_ENGINE_SHARED_MODEL_CACHE", "").strip()
+    if shared_cache:
+        candidates.append(Path(shared_cache))
 
     for root in candidates:
         if not root.is_dir():
@@ -63,6 +95,69 @@ def _find_local_model_dir(base_dir: str | Path | None = None) -> Path | None:
     return None
 
 
+UNSAFE_MODEL_FILE_SUFFIXES = frozenset({".py", ".pkl", ".pickle", ".bin", ".pt"})
+FORBIDDEN_MODEL_CONFIG_KEYS = frozenset({"auto_map", "_attn_implementation_internal"})
+
+
+def _scan_forbidden_config_keys(obj: Any) -> str | None:
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k in FORBIDDEN_MODEL_CONFIG_KEYS:
+                return str(k)
+            hit = _scan_forbidden_config_keys(v)
+            if hit is not None:
+                return hit
+    elif isinstance(obj, list):
+        for item in obj:
+            hit = _scan_forbidden_config_keys(item)
+            if hit is not None:
+                return hit
+    return None
+
+
+def _verify_safe_model_dir(model_dir: Path) -> None:
+    """Enforce safetensors-only weights and reject config/modules.json code-execution vectors."""
+    if not model_dir.is_dir():
+        raise SecurityBoundaryError(f"Model directory does not exist: {model_dir}")
+
+    for path in model_dir.rglob("*"):
+        if path.is_symlink():
+            raise SecurityBoundaryError(f"Symlinks are forbidden in model directory: {path.name}")
+        if path.is_file() and path.suffix.lower() in UNSAFE_MODEL_FILE_SUFFIXES:
+            raise SecurityBoundaryError(
+                f"Unsafe file extension {path.suffix!r} in model directory ({path.name}); only .safetensors weights are permitted."
+            )
+
+    cfg_path = model_dir / "config.json"
+    if cfg_path.is_file():
+        try:
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise SecurityBoundaryError(f"Invalid model config.json: {exc}") from exc
+        bad_key = _scan_forbidden_config_keys(cfg)
+        if bad_key is not None:
+            raise SecurityBoundaryError(
+                f"Forbidden key {bad_key!r} detected in model config.json (CVE-2026-4372 guard)."
+            )
+
+    mods_path = model_dir / "modules.json"
+    if mods_path.is_file():
+        try:
+            mods = json.loads(mods_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise SecurityBoundaryError(f"Invalid model modules.json: {exc}") from exc
+        if not isinstance(mods, list):
+            raise SecurityBoundaryError("Model modules.json must contain a JSON array.")
+        for entry in mods:
+            if not isinstance(entry, dict):
+                raise SecurityBoundaryError("Model modules.json entries must be JSON objects.")
+            mtype = str(entry.get("type") or "")
+            if not mtype.startswith("sentence_transformers.models."):
+                raise SecurityBoundaryError(
+                    f"Disallowed module type {mtype!r} in modules.json (CVE-2026-68770 guard)."
+                )
+
+
 def _try_load_offline_embedder(base_dir: str | Path | None = None) -> Any | None:
     model_dir = _find_local_model_dir(base_dir=base_dir)
     if model_dir is None:
@@ -74,22 +169,26 @@ def _try_load_offline_embedder(base_dir: str | Path | None = None) -> Any | None
     os.environ["TEMP"] = str(tmp_dir)
     os.environ["TMP"] = str(tmp_dir)
     try:
+        _verify_safe_model_dir(model_dir)
         from sentence_transformers import SentenceTransformer
 
-        model = SentenceTransformer(str(model_dir), local_files_only=True)
+        model = SentenceTransformer(
+            str(model_dir),
+            local_files_only=True,
+            trust_remote_code=False,
+        )
         setattr(model, "model_hash", hashlib.sha256(str(model_dir).encode("utf-8")).hexdigest()[:16])
         return model
     except Exception:
         return None
 
 
-def _embed_texts(embedder: Any, texts: list[str]) -> np.ndarray:
-    vecs = np.asarray(embedder.encode(texts), dtype=np.float32)
-    if vecs.ndim == 1:
-        vecs = vecs.reshape(1, -1)
-    norms = np.linalg.norm(vecs, axis=1, keepdims=True)
-    norms[norms == 0.0] = 1.0
-    return vecs / norms
+def _embed_texts(embedder: Any, texts: list[str]) -> list[array]:
+    raw = embedder.encode(texts)
+    raw_list = raw.tolist() if hasattr(raw, "tolist") else list(raw)
+    if raw_list and not isinstance(raw_list[0], (list, tuple, array)):
+        raw_list = [raw_list]
+    return [_normalize_vec(row) for row in raw_list]
 
 
 def _get_model_hash(embedder: Any) -> str:
@@ -157,7 +256,7 @@ def build_vectors(
                         oid,
                         model_hash,
                         hashlib.sha256(txt.encode("utf-8")).hexdigest(),
-                        json.dumps([round(float(x), 6) for x in mat[idx].tolist()]),
+                        json.dumps([round(float(x), 6) for x in mat[idx]]),
                     )
                     for idx, (kind, oid, txt) in enumerate(records)
                 ],
@@ -195,9 +294,52 @@ def _lexical_score(query: str, searchable_text: str, exact_keys: list[str]) -> t
     coverage = hits / len(q_tokens)
     if q_stripped.lower() in text_low:
         coverage = min(1.0, coverage + 0.15)
+    # Add light character 3-gram similarity over exact keys for typo resilience
+    best_tri = max((_trigram_jaccard(q_stripped, k) for k in exact_keys if k), default=0.0)
+    combined = max(coverage, best_tri * 0.65)
     if exact_match:
-        coverage = max(coverage, 1.0)
-    return min(1.0, coverage), exact_match
+        combined = max(combined, 1.0)
+    return min(1.0, combined), exact_match
+
+
+def _bm25_corpus_scores(
+    query: str, docs_tokens: list[list[str]], k1: float = 1.5, b: float = 0.75
+) -> list[float]:
+    q_tokens = _tokenize(query)
+    n_docs = len(docs_tokens)
+    if not q_tokens or n_docs == 0:
+        return [0.0] * n_docs
+    avgdl = sum(len(d) for d in docs_tokens) / n_docs
+    if avgdl <= 0.0:
+        return [0.0] * n_docs
+
+    df: dict[str, int] = {}
+    for qt in set(q_tokens):
+        df[qt] = sum(1 for d in docs_tokens if qt in d)
+
+    scores: list[float] = []
+    for d in docs_tokens:
+        dl = len(d)
+        if dl == 0:
+            scores.append(0.0)
+            continue
+        tf_map: dict[str, int] = {}
+        for tok in d:
+            tf_map[tok] = tf_map.get(tok, 0) + 1
+        s = 0.0
+        for qt in q_tokens:
+            tf = tf_map.get(qt, 0)
+            if tf <= 0:
+                continue
+            idf = math.log(1.0 + (n_docs - df[qt] + 0.5) / (df[qt] + 0.5))
+            denom = tf + k1 * (1.0 - b + b * (dl / avgdl))
+            s += idf * (tf * (k1 + 1.0)) / denom
+        scores.append(s)
+
+    max_s = max(scores, default=0.0)
+    if max_s <= 0.0:
+        return [0.0] * n_docs
+    return [s / max_s for s in scores]
 
 
 def _related_terms_map(
@@ -229,7 +371,7 @@ def search_ontology(
     base_dir: str | Path | None = None,
     embedder: Any | None = None,
 ) -> dict[str, Any]:
-    """Search ontology Terms, Attributes, and Metrics with hybrid vector/lexical scoring."""
+    """Search ontology Terms, Attributes, and Metrics with hybrid vector + BM25/trigram scoring."""
     capped_limit = max(1, min(int(limit), 50))
     allowed_kinds = set(kinds) if kinds else {"term", "attribute", "metric"}
 
@@ -244,10 +386,9 @@ def search_ontology(
             for r in conn.execute("SELECT * FROM _ont_vectors")
         }
 
-    term_by_id = {t["id"]: t for t in terms}
     related_map = _related_terms_map(terms, rels)
 
-    q_vec: np.ndarray | None = None
+    q_vec: array | None = None
     active_hash: str | None = None
     if vec_rows and (query or "").strip():
         active_embedder = embedder if embedder is not None else _try_load_offline_embedder(base_dir=base_dir)
@@ -255,7 +396,7 @@ def search_ontology(
             active_hash = _get_model_hash(active_embedder)
             q_vec = _embed_texts(active_embedder, [query])[0]
 
-    candidates: list[dict[str, Any]] = []
+    raw_records: list[dict[str, Any]] = []
 
     if "term" in allowed_kinds:
         for t in terms:
@@ -264,17 +405,7 @@ def search_ontology(
             t_tables = json.loads(t["tables_json"] or "[]")
             t_syns = json.loads(t["synonyms_json"] or "[]")
             searchable = f"{t['id']} {t['name']} {t['description']} {' '.join(t_syns)} {' '.join(t_tables)}"
-            lex, exact = _lexical_score(query, searchable, [t["id"], t["name"], *t_syns, *t_tables])
-            vec_info = vec_rows.get(("term", t["id"]))
-            if q_vec is not None and vec_info and vec_info[0] == active_hash:
-                cos = max(0.0, float(np.dot(q_vec, np.asarray(vec_info[1], dtype=np.float32))))
-                base_score = 0.7 * cos + 0.3 * lex
-            else:
-                base_score = lex
-            if base_score <= 0.0 and not exact and (query or "").strip():
-                continue
-            score = base_score + (0.10 if t["status"] == "certified" else 0.0) + (0.25 if exact else 0.0)
-            candidates.append(
+            raw_records.append(
                 {
                     "kind": "term",
                     "id": t["id"],
@@ -286,7 +417,8 @@ def search_ontology(
                     "distinct_ratio": None,
                     "sample_values": [],
                     "related_terms": related_map.get(t["id"], []),
-                    "score": round(score, 4),
+                    "searchable": searchable,
+                    "exact_keys": [t["id"], t["name"], *t_syns, *t_tables],
                 }
             )
 
@@ -295,18 +427,8 @@ def search_ontology(
             if certified_only and a["status"] != "certified":
                 continue
             searchable = f"{a['id']} {a['name']} {a['table_name']} {a['column_name']} {a['role']} {a['description']}"
-            lex, exact = _lexical_score(query, searchable, [a["id"], a["name"], a["column_name"]])
-            vec_info = vec_rows.get(("attribute", a["id"]))
-            if q_vec is not None and vec_info and vec_info[0] == active_hash:
-                cos = max(0.0, float(np.dot(q_vec, np.asarray(vec_info[1], dtype=np.float32))))
-                base_score = 0.7 * cos + 0.3 * lex
-            else:
-                base_score = lex
-            if base_score <= 0.0 and not exact and (query or "").strip():
-                continue
-            score = base_score + (0.10 if a["status"] == "certified" else 0.0) + (0.25 if exact else 0.0)
             col_meta = catalog.get(a["table_name"], {}).get("columns", {}).get(a["column_name"], {})
-            candidates.append(
+            raw_records.append(
                 {
                     "kind": "attribute",
                     "id": a["id"],
@@ -320,7 +442,8 @@ def search_ontology(
                     "distinct_ratio": col_meta.get("distinct_ratio"),
                     "sample_values": col_meta.get("sample_values", [])[:5],
                     "related_terms": related_map.get(a["term_id"], []),
-                    "score": round(score, 4),
+                    "searchable": searchable,
+                    "exact_keys": [a["id"], a["name"], a["column_name"]],
                 }
             )
 
@@ -330,17 +453,7 @@ def search_ontology(
                 continue
             m_tables = json.loads(m["tables_json"] or "[]")
             searchable = f"{m['id']} {m['name']} {m['description']} {' '.join(m_tables)}"
-            lex, exact = _lexical_score(query, searchable, [m["id"], m["name"]])
-            vec_info = vec_rows.get(("metric", m["id"]))
-            if q_vec is not None and vec_info and vec_info[0] == active_hash:
-                cos = max(0.0, float(np.dot(q_vec, np.asarray(vec_info[1], dtype=np.float32))))
-                base_score = 0.7 * cos + 0.3 * lex
-            else:
-                base_score = lex
-            if base_score <= 0.0 and not exact and (query or "").strip():
-                continue
-            score = base_score + (0.10 if m["status"] == "certified" else 0.0) + (0.25 if exact else 0.0)
-            candidates.append(
+            raw_records.append(
                 {
                     "kind": "metric",
                     "id": m["id"],
@@ -353,9 +466,36 @@ def search_ontology(
                     "distinct_ratio": None,
                     "sample_values": [],
                     "related_terms": related_map.get(m["term_id"], []),
-                    "score": round(score, 4),
+                    "searchable": searchable,
+                    "exact_keys": [m["id"], m["name"]],
                 }
             )
+
+    bm25_scores = _bm25_corpus_scores(query, [_tokenize(r["searchable"]) for r in raw_records])
+
+    candidates: list[dict[str, Any]] = []
+    q_stripped = (query or "").strip()
+    for rec, bm25_norm in zip(raw_records, bm25_scores):
+        cov_lex, exact = _lexical_score(query, rec["searchable"], rec["exact_keys"])
+        tri = max((_trigram_jaccard(q_stripped, k) for k in rec["exact_keys"] if k), default=0.0) if q_stripped else 0.0
+        lex = min(1.0, 0.55 * cov_lex + 0.30 * bm25_norm + 0.15 * tri) if q_stripped else 0.5
+        if exact:
+            lex = max(lex, 1.0)
+
+        vec_info = vec_rows.get((rec["kind"], rec["id"]))
+        if q_vec is not None and vec_info and vec_info[0] == active_hash:
+            cos = max(0.0, _dot_vec(q_vec, vec_info[1]))
+            base_score = 0.7 * cos + 0.3 * lex
+        else:
+            base_score = lex
+
+        if base_score <= 0.0 and not exact and q_stripped:
+            continue
+
+        score = base_score + (0.10 if rec["status"] == "certified" else 0.0) + (0.25 if exact else 0.0)
+        entry = {k: v for k, v in rec.items() if k not in {"searchable", "exact_keys"}}
+        entry["score"] = round(score, 4)
+        candidates.append(entry)
 
     candidates.sort(
         key=lambda item: (
@@ -475,6 +615,9 @@ def get_term(
                     "is_default": bool(r["is_default"]),
                     "status": r["status"],
                     "verified_join_ratio": r["verified_join_ratio"],
+                    "confidence": r.get("confidence"),
+                    "evidence_summary": r.get("evidence_summary") or "",
+                    "repair_sql_hint": r.get("repair_sql_hint") or "",
                 }
                 for r in rels
             ],
@@ -544,10 +687,36 @@ def _resolve_tables(
     return []
 
 
+def _dijkstra_shortest_path(
+    adj: dict[str, dict[str, tuple[float, dict[str, Any]]]],
+    start: str,
+    goal: str,
+) -> tuple[float, list[str]] | None:
+    if start == goal:
+        return 0.0, [start]
+    heap: list[tuple[float, int, list[str]]] = [(0.0, 1, [start])]
+    best: dict[str, tuple[float, int]] = {start: (0.0, 1)}
+
+    while heap:
+        cost, hops, path = heapq.heappop(heap)
+        node = path[-1]
+        if (cost, hops) > best.get(node, (float("inf"), 10**9)):
+            continue
+        if node == goal:
+            return cost, path
+        for nbr, (w, _rel) in sorted(adj.get(node, {}).items()):
+            ncost = round(cost + w, 8)
+            nhops = hops + 1
+            if (ncost, nhops) < best.get(nbr, (float("inf"), 10**9)):
+                best[nbr] = (ncost, nhops)
+                heapq.heappush(heap, (ncost, nhops, [*path, nbr]))
+    return None
+
+
 def find_join_path(
     workspace: str, source: str, target: str, base_dir: str | Path | None = None
 ) -> dict[str, Any]:
-    """Find the lowest-cost join path between two Terms or physical tables."""
+    """Find the lowest-cost join path between two Terms or physical tables using stdlib Dijkstra."""
     with closing(connect_readonly(workspace, base_dir=base_dir, allow_internal_tables=True)) as conn:
         catalog = load_catalog(conn)
         terms = [dict(r) for r in conn.execute("SELECT * FROM _ont_terms")]
@@ -560,33 +729,31 @@ def find_join_path(
     if not tgt_tables:
         return {"ok": False, "workspace": workspace, "error": f"Unknown target term/table: {target!r}"}
 
-    # Build weighted Graph keeping the preferred relationship per table pair
-    graph = nx.Graph()
-    for tbl in catalog:
-        graph.add_node(tbl)
-
+    adj: dict[str, dict[str, tuple[float, dict[str, Any]]]] = {tbl: {} for tbl in catalog}
     for rel in rels:
         u = rel["source_table"]
         v = rel["target_table"]
+        if u not in adj or v not in adj:
+            continue
         is_def = bool(rel["is_default"])
         is_cert = rel["status"] == "certified"
         weight = (1.0 if is_cert else 1.2) if is_def else (2.0 if is_cert else 2.2)
-        if graph.has_edge(u, v) and graph[u][v]["weight"] <= weight:
-            continue
-        graph.add_edge(u, v, weight=weight, rel=rel)
+        if v not in adj[u] or weight < adj[u][v][0]:
+            adj[u][v] = (weight, rel)
+            adj[v][u] = (weight, rel)
 
     best_path: list[str] | None = None
-    best_cost = float("inf")
+    best_rank: tuple[float, int, list[str]] | None = None
     for s in src_tables:
         for t in tgt_tables:
-            try:
-                path = nx.shortest_path(graph, s, t, weight="weight")
-                cost = sum(graph[path[i]][path[i + 1]]["weight"] for i in range(len(path) - 1))
-                if cost < best_cost:
-                    best_cost = cost
-                    best_path = path
-            except nx.NetworkXNoPath:
+            found = _dijkstra_shortest_path(adj, s, t)
+            if found is None:
                 continue
+            cost, path = found
+            cand_rank = (round(cost, 8), len(path), path)
+            if best_rank is None or cand_rank < best_rank:
+                best_rank = cand_rank
+                best_path = path
 
     if best_path is None:
         return {
@@ -605,7 +772,7 @@ def find_join_path(
     for i in range(len(best_path) - 1):
         u = best_path[i]
         v = best_path[i + 1]
-        rel = graph[u][v]["rel"]
+        _w, rel = adj[u][v]
         if u == rel["source_table"] and v == rel["target_table"]:
             u_col, v_col = rel["source_column"], rel["target_column"]
             direction = rel["cardinality"]
@@ -635,6 +802,9 @@ def find_join_path(
                 "status": rel["status"],
                 "is_default": bool(rel["is_default"]),
                 "verified_join_ratio": rel["verified_join_ratio"],
+                "confidence": rel.get("confidence"),
+                "evidence_summary": rel.get("evidence_summary") or "",
+                "repair_sql_hint": rel.get("repair_sql_hint") or "",
                 "sql_join": join_clause,
             }
         )

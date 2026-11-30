@@ -9,9 +9,11 @@ from typing import Any
 
 from .budget import fit
 from .compiler import compile_ontology, export_ossie, scaffold_ontology
+from .diagnostics import explain_relationships, export_xai_html
 from .guardrails import run_sql, validate_sql
 from .ingest import ingest_source
 from .mcp_server import make_server
+from .priors import ingest_priors
 from .profiler import profile_workspace
 from .search import (
     build_vectors,
@@ -41,8 +43,18 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ing.add_argument("source_path")
     p_ing.add_argument("--force", action="store_true")
 
+    p_pri = sub.add_parser("ingest-priors", help="Ingest static SQL DDL/Views/Procs and CSV/XLSX/JSON dictionaries as FK priors.")
+    p_pri.add_argument("workspace")
+    p_pri.add_argument("prior_path")
+
     p_prof = sub.add_parser("profile", help="Profile tables/columns and discover FK candidates.")
     p_prof.add_argument("workspace")
+
+    p_xai = sub.add_parser("explain", help="Explain FK decisions, repair SQL hints, or export standalone xAI HTML.")
+    p_xai.add_argument("workspace")
+    p_xai.add_argument("--table", dest="table_or_term", default=None, help="Filter by table or term name.")
+    p_xai.add_argument("--decision", default=None, choices=["selected", "needs_repair", "rejected"])
+    p_xai.add_argument("--html", dest="html_path", default=None, help="Write standalone design-system xAI HTML report.")
 
     p_scaf = sub.add_parser("scaffold", help="Generate or non-destructively merge draft ontology.yaml.")
     p_scaf.add_argument("workspace")
@@ -124,8 +136,20 @@ def main(argv: list[str] | None = None) -> int:
         res: dict[str, Any]
         if cmd == "ingest":
             res = ingest_source(args.workspace, args.source_path, base_dir=base_dir, force=args.force)
+        elif cmd == "ingest-priors":
+            res = ingest_priors(args.workspace, args.prior_path, base_dir=base_dir)
         elif cmd == "profile":
             res = profile_workspace(args.workspace, base_dir=base_dir)
+        elif cmd == "explain":
+            if args.html_path:
+                res = export_xai_html(args.workspace, args.html_path, base_dir=base_dir)
+            else:
+                res = explain_relationships(
+                    args.workspace,
+                    table_or_term=args.table_or_term,
+                    decision=args.decision,
+                    base_dir=base_dir,
+                )
         elif cmd == "scaffold":
             res = scaffold_ontology(args.workspace, args.yaml_path, base_dir=base_dir)
         elif cmd == "compile":

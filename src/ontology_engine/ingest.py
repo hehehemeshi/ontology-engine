@@ -1,19 +1,20 @@
 """Read-only, SHA-256 idempotent multi-table ingestion into SQLite."""
 from __future__ import annotations
 
+from contextlib import closing
+import csv
 import datetime as dt
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
 import sqlite3
 from typing import Any
 
-import openpyxl
-import pandas as pd
-
 from .budget import fit
 from .store import _sqlite_ro_uri, connect_rw, quote_ident
+from .xlsx_reader import read_xlsx_sheets
 
 IDENT_CLEAN_RE = re.compile(r"[^a-z0-9_]+")
 LEADING_ZERO_CODE_RE = re.compile(r"^0\d+$")
@@ -53,9 +54,11 @@ def _normalize_cell(val: Any) -> Any:
         return None
     if isinstance(val, bool):
         return int(val)
-    if isinstance(val, (int, float)):
-        if pd.isna(val):
+    if isinstance(val, float):
+        if math.isnan(val):
             return None
+        return val
+    if isinstance(val, int):
         return val
     if isinstance(val, dt.datetime):
         if val.hour == 0 and val.minute == 0 and val.second == 0 and val.microsecond == 0:
@@ -65,8 +68,6 @@ def _normalize_cell(val: Any) -> Any:
         return val.isoformat()
     if isinstance(val, dt.time):
         return val.isoformat(timespec="seconds")
-    if pd.isna(val):
-        return None
     return str(val)
 
 
@@ -202,57 +203,106 @@ def _select_excel_header_row(grid: list[list[Any]]) -> int:
 def _ingest_xlsx(
     conn: sqlite3.Connection, path: Path, sha256: str, existing_tables: set[str]
 ) -> list[dict[str, Any]]:
-    wb = openpyxl.load_workbook(filename=str(path), read_only=True, data_only=True)
     ingested: list[dict[str, Any]] = []
-    try:
-        for sheet_name in wb.sheetnames:
-            ws = wb[sheet_name]
-            raw_rows: list[list[Any]] = []
-            for row in ws.iter_rows(values_only=True):
-                if row is None:
-                    continue
-                if any(cell is not None and str(cell).strip() != "" for cell in row):
-                    raw_rows.append(list(row))
-            if not raw_rows:
-                continue
-            header_idx = _select_excel_header_row(raw_rows)
-            headers = raw_rows[header_idx]
-            data_rows = raw_rows[header_idx + 1 :]
-            # Trim trailing completely empty columns
-            max_col = 0
-            for r in [headers, *data_rows]:
-                for c_idx in range(len(r) - 1, -1, -1):
-                    if r[c_idx] is not None and str(r[c_idx]).strip() != "":
-                        max_col = max(max_col, c_idx + 1)
-                        break
-            if max_col == 0:
-                continue
-            headers = [
-                headers[i] if i < len(headers) and headers[i] is not None and str(headers[i]).strip() != ""
-                else f"col_{i+1}"
-                for i in range(max_col)
-            ]
-            trimmed_rows = [r[:max_col] for r in data_rows]
-            t_name = sanitize_identifier(sheet_name, "table", existing_tables)
-            ingested.append(
-                _write_table_to_store(conn, t_name, sheet_name, sha256, headers, trimmed_rows)
-            )
-    finally:
-        wb.close()
+    for sheet_name, raw_rows in read_xlsx_sheets(path):
+        if not raw_rows:
+            continue
+        header_idx = _select_excel_header_row(raw_rows)
+        headers = raw_rows[header_idx]
+        data_rows = raw_rows[header_idx + 1 :]
+        # Trim trailing completely empty columns
+        max_col = 0
+        for r in [headers, *data_rows]:
+            for c_idx in range(len(r) - 1, -1, -1):
+                if r[c_idx] is not None and str(r[c_idx]).strip() != "":
+                    max_col = max(max_col, c_idx + 1)
+                    break
+        if max_col == 0:
+            continue
+        headers = [
+            headers[i] if i < len(headers) and headers[i] is not None and str(headers[i]).strip() != ""
+            else f"col_{i+1}"
+            for i in range(max_col)
+        ]
+        trimmed_rows = [r[:max_col] for r in data_rows]
+        t_name = sanitize_identifier(sheet_name, "table", existing_tables)
+        ingested.append(
+            _write_table_to_store(conn, t_name, sheet_name, sha256, headers, trimmed_rows)
+        )
     return ingested
 
 
-def _ingest_dataframe(
+def _ingest_csv_or_tsv(
     conn: sqlite3.Connection,
-    df: pd.DataFrame,
-    original_name: str,
+    path: Path,
+    sep: str,
     sha256: str,
     existing_tables: set[str],
 ) -> dict[str, Any]:
-    t_name = sanitize_identifier(original_name, "table", existing_tables)
-    headers = list(df.columns)
-    rows = df.where(pd.notna(df), None).values.tolist()
-    return _write_table_to_store(conn, t_name, original_name, sha256, headers, rows)
+    with path.open("r", encoding="utf-8-sig", newline="") as fh:
+        reader = csv.reader(fh, delimiter=sep)
+        raw_rows = list(reader)
+    if not raw_rows:
+        headers: list[Any] = []
+        data_rows: list[list[Any]] = []
+    else:
+        headers = raw_rows[0]
+        data_rows = [r for r in raw_rows[1:] if any(c != "" for c in r)]
+    t_name = sanitize_identifier(path.stem, "table", existing_tables)
+    return _write_table_to_store(conn, t_name, path.stem, sha256, headers, data_rows)
+
+
+def _ingest_json_records(
+    conn: sqlite3.Connection,
+    path: Path,
+    sha256: str,
+    existing_tables: set[str],
+    is_jsonl: bool,
+) -> dict[str, Any]:
+    text = path.read_text(encoding="utf-8-sig")
+    if is_jsonl:
+        records = [json.loads(line) for line in text.splitlines() if line.strip()]
+    else:
+        loaded = json.loads(text)
+        if isinstance(loaded, dict) and isinstance(loaded.get("rows"), list):
+            records = loaded["rows"]
+        elif isinstance(loaded, dict):
+            records = [loaded]
+        elif isinstance(loaded, list):
+            records = loaded
+        else:
+            raise ValueError(f"Unsupported JSON tabular structure in {path}")
+    headers: list[str] = []
+    seen: set[str] = set()
+    for rec in records:
+        if not isinstance(rec, dict):
+            raise ValueError(f"Expected JSON object rows in {path}")
+        for k in rec.keys():
+            ks = str(k)
+            if ks not in seen:
+                seen.add(ks)
+                headers.append(ks)
+    rows = [[rec.get(h) for h in headers] for rec in records]
+    t_name = sanitize_identifier(path.stem, "table", existing_tables)
+    return _write_table_to_store(conn, t_name, path.stem, sha256, headers, rows)
+
+
+def _ingest_parquet(
+    conn: sqlite3.Connection, path: Path, sha256: str, existing_tables: set[str]
+) -> dict[str, Any]:
+    try:
+        import pyarrow.parquet as pq
+    except ImportError as exc:
+        raise RuntimeError(
+            "Parquet ingestion requires optional 'pyarrow>=26.0.1'; convert to CSV/XLSX/SQLite or install pyarrow."
+        ) from exc
+    table = pq.read_table(path)
+    pydict = table.to_pydict()
+    headers = list(pydict.keys())
+    num_rows = table.num_rows
+    rows = [[pydict[h][r_idx] for h in headers] for r_idx in range(num_rows)]
+    t_name = sanitize_identifier(path.stem, "table", existing_tables)
+    return _write_table_to_store(conn, t_name, path.stem, sha256, headers, rows)
 
 
 def _ingest_sqlite_file(
@@ -290,7 +340,7 @@ def ingest_source(
 
     files: list[Path]
     if target.is_dir():
-        supported = {".csv", ".tsv", ".xlsx", ".xlsm", ".parquet", ".sqlite", ".sqlite3", ".db"}
+        supported = {".csv", ".tsv", ".xlsx", ".xlsm", ".json", ".jsonl", ".parquet", ".sqlite", ".sqlite3", ".db"}
         files = sorted(
             p for p in target.iterdir() if p.is_file() and p.suffix.lower() in supported
         )
@@ -302,7 +352,7 @@ def ingest_source(
     now = dt.datetime.now(dt.timezone.utc).isoformat()
     results: list[dict[str, Any]] = []
 
-    with connect_rw(workspace, base_dir=base_dir) as conn:
+    with closing(connect_rw(workspace, base_dir=base_dir)) as conn:
         existing_tables = {
             row["table_name"]
             for row in conn.execute("SELECT table_name FROM _catalog_tables")
@@ -342,16 +392,17 @@ def ingest_source(
                     kind = "xlsx"
                 elif suffix in {".csv", ".tsv"}:
                     sep = "\t" if suffix == ".tsv" else ","
-                    df = pd.read_csv(file_path, sep=sep, dtype=object, keep_default_na=False)
+                    tables_out = [_ingest_csv_or_tsv(conn, file_path, sep, sha, existing_tables)]
+                    kind = suffix.lstrip(".")
+                elif suffix in {".json", ".jsonl"}:
                     tables_out = [
-                        _ingest_dataframe(conn, df, file_path.stem, sha, existing_tables)
+                        _ingest_json_records(
+                            conn, file_path, sha, existing_tables, is_jsonl=(suffix == ".jsonl")
+                        )
                     ]
                     kind = suffix.lstrip(".")
                 elif suffix == ".parquet":
-                    df = pd.read_parquet(file_path)
-                    tables_out = [
-                        _ingest_dataframe(conn, df, file_path.stem, sha, existing_tables)
-                    ]
+                    tables_out = [_ingest_parquet(conn, file_path, sha, existing_tables)]
                     kind = "parquet"
                 elif suffix in {".sqlite", ".sqlite3", ".db"}:
                     tables_out = _ingest_sqlite_file(conn, file_path, sha, existing_tables)

@@ -1,6 +1,7 @@
 """Confined SQLite workspace store and C-level SQL authorizer/inspector."""
 from __future__ import annotations
 
+from contextlib import closing
 from dataclasses import dataclass, field
 import json
 import os
@@ -100,7 +101,65 @@ CREATE TABLE IF NOT EXISTS _ont_relationships (
     is_default INTEGER NOT NULL DEFAULT 1,
     status TEXT NOT NULL,
     verified_join_ratio REAL,
-    description TEXT NOT NULL DEFAULT ''
+    description TEXT NOT NULL DEFAULT '',
+    confidence REAL,
+    evidence_summary TEXT NOT NULL DEFAULT '',
+    repair_sql_hint TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS _prior_tables (
+    table_name TEXT PRIMARY KEY,
+    description TEXT NOT NULL DEFAULT '',
+    grain_hint TEXT NOT NULL DEFAULT '',
+    source_file TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS _prior_columns (
+    table_name TEXT NOT NULL,
+    column_name TEXT NOT NULL,
+    role_hint TEXT NOT NULL DEFAULT '',
+    description TEXT NOT NULL DEFAULT '',
+    enum_hint TEXT NOT NULL DEFAULT '',
+    is_pk_hint INTEGER NOT NULL DEFAULT 0,
+    source_file TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (table_name, column_name)
+);
+
+CREATE TABLE IF NOT EXISTS _prior_relationships (
+    source_table TEXT NOT NULL,
+    source_column TEXT NOT NULL,
+    target_table TEXT NOT NULL,
+    target_column TEXT NOT NULL,
+    prior_kind TEXT NOT NULL,
+    frequency INTEGER NOT NULL DEFAULT 1,
+    constraint_name TEXT NOT NULL DEFAULT '',
+    extra_join_pairs_json TEXT NOT NULL DEFAULT '[]',
+    source_file TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (source_table, source_column, target_table, target_column, prior_kind)
+);
+
+CREATE TABLE IF NOT EXISTS _catalog_fk_decisions (
+    source_table TEXT NOT NULL,
+    source_column TEXT NOT NULL,
+    target_table TEXT NOT NULL,
+    target_column TEXT NOT NULL,
+    decision TEXT NOT NULL,
+    confidence REAL NOT NULL,
+    containment REAL,
+    join_match_count INTEGER,
+    join_match_ratio REAL,
+    cardinality TEXT,
+    prior_kinds_json TEXT NOT NULL DEFAULT '[]',
+    prior_frequency INTEGER NOT NULL DEFAULT 0,
+    evidence_summary TEXT NOT NULL,
+    rejection_or_issue_code TEXT,
+    repair_strategy TEXT,
+    repair_sql_hint TEXT,
+    repaired_containment REAL,
+    repaired_join_ratio REAL,
+    sample_matches_json TEXT NOT NULL DEFAULT '[]',
+    sample_orphans_json TEXT NOT NULL DEFAULT '[]',
+    PRIMARY KEY (source_table, source_column, target_table, target_column)
 );
 
 CREATE TABLE IF NOT EXISTS _ont_metrics (
@@ -138,6 +197,18 @@ ALLOWED_SQLITE_ACTIONS = frozenset(
 
 class SecurityBoundaryError(ValueError):
     """Raised when a path or SQL operation violates confinement or read-only rules."""
+
+
+def assert_safe_path(path: str | Path) -> Path:
+    """Reject path traversal (`..`) and symlink/junction redirection across ancestors."""
+    raw = Path(path)
+    if ".." in raw.parts:
+        raise SecurityBoundaryError(f"Path traversal ('..') is disallowed: {path}")
+    abs_p = raw.absolute()
+    for anc in [abs_p, *abs_p.parents]:
+        if anc.exists() and anc.resolve() != anc:
+            raise SecurityBoundaryError(f"Symlink/junction path redirection is disallowed: {anc}")
+    return abs_p
 
 
 def resolve_local_dir(base_dir: str | Path | None = None) -> Path:
@@ -197,7 +268,7 @@ def list_workspace_summaries(base_dir: str | Path | None = None) -> list[dict[st
         db_path = folder / "store.sqlite3"
         if not db_path.is_file():
             continue
-        with connect_readonly(db_path, allow_internal_tables=True) as conn:
+        with closing(connect_readonly(db_path, allow_internal_tables=True)) as conn:
             tables = conn.execute("SELECT COUNT(*) FROM _catalog_tables").fetchone()[0]
             terms = conn.execute("SELECT COUNT(*) FROM _ont_terms").fetchone()[0]
             certified_terms = conn.execute(
@@ -209,6 +280,16 @@ def list_workspace_summaries(base_dir: str | Path | None = None) -> list[dict[st
             compiled_row = conn.execute(
                 "SELECT value FROM _ont_meta WHERE key = 'compiled_at'"
             ).fetchone()
+            try:
+                prior_rels = conn.execute("SELECT COUNT(*) FROM _prior_relationships").fetchone()[0]
+            except sqlite3.OperationalError:
+                prior_rels = 0
+            try:
+                needs_repair = conn.execute(
+                    "SELECT COUNT(*) FROM _catalog_fk_decisions WHERE decision = 'needs_repair'"
+                ).fetchone()[0]
+            except sqlite3.OperationalError:
+                needs_repair = 0
         summaries.append(
             {
                 "workspace": folder.name,
@@ -218,6 +299,8 @@ def list_workspace_summaries(base_dir: str | Path | None = None) -> list[dict[st
                 "relationships": rels,
                 "metrics": metrics,
                 "indexed_vectors": vectors,
+                "prior_relationships": prior_rels,
+                "needs_repair_fks": needs_repair,
                 "compiled_at": compiled_row[0] if compiled_row else None,
                 "ready_for_queries": tables > 0 and terms > 0,
             }
@@ -225,11 +308,25 @@ def list_workspace_summaries(base_dir: str | Path | None = None) -> list[dict[st
     return summaries
 
 
+def _ensure_schema_migrations(conn: sqlite3.Connection) -> None:
+    """Apply safe additive column migrations for pre-v0.3 workspaces."""
+    cols = {row["name"] for row in conn.execute("PRAGMA table_info(_ont_relationships)")}
+    migrations = [
+        ("confidence", "REAL"),
+        ("evidence_summary", "TEXT NOT NULL DEFAULT ''"),
+        ("repair_sql_hint", "TEXT NOT NULL DEFAULT ''"),
+    ]
+    for col_name, col_ddl in migrations:
+        if col_name not in cols:
+            conn.execute(f"ALTER TABLE _ont_relationships ADD COLUMN {col_name} {col_ddl}")
+
+
 def connect_rw(workspace: str, base_dir: str | Path | None = None) -> sqlite3.Connection:
     db_path = workspace_db_path(workspace, base_dir=base_dir, must_exist=False)
     conn = sqlite3.connect(str(db_path))
     conn.row_factory = sqlite3.Row
     conn.executescript(SCHEMA_SQL)
+    _ensure_schema_migrations(conn)
     return conn
 
 

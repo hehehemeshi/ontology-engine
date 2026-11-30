@@ -1,15 +1,14 @@
-"""Curated 8-tool FastMCP server with session retrieval-scope tracking."""
+"""Curated 9-tool pure-stdlib stdio MCP server with session retrieval-scope tracking."""
 from __future__ import annotations
 
 from pathlib import Path
 from typing import Any
 
-from mcp.server.fastmcp import FastMCP
-from mcp.types import ToolAnnotations
-
 from .budget import fit
+from .diagnostics import explain_relationships as diag_explain_relationships
 from .guardrails import run_sql as guardrail_run_sql
 from .guardrails import validate_sql as guardrail_validate_sql
+from .mcp_stdio import StdioMCPServer, ToolAnnotations
 from .search import check_answerable as search_check_answerable
 from .search import find_join_path as search_find_join_path
 from .search import get_metric as search_get_metric
@@ -25,9 +24,9 @@ READONLY_ANNOTATIONS = ToolAnnotations(
 )
 
 
-def make_server(base_dir: str | Path | None = None) -> FastMCP:
-    """Create a FastMCP server exposing the 8 curated read-only ontology & SQL tools."""
-    mcp = FastMCP(
+def make_server(base_dir: str | Path | None = None) -> StdioMCPServer:
+    """Create a pure-stdlib MCP server exposing the 9 curated read-only ontology & SQL tools."""
+    mcp = StdioMCPServer(
         name="ontology-engine",
         instructions=(
             "Read-only ontology explorer and guardrailed SQL analytics server. "
@@ -171,6 +170,31 @@ def make_server(base_dir: str | Path | None = None) -> FastMCP:
             retrieved_metrics=_met_set(workspace),
             base_dir=base_dir,
         )
+
+    @mcp.tool(
+        name="explain_relationships",
+        description="Explain FK selection, rejection guards, multi-evidence confidence, and repair SQL hints (xAI ledger).",
+        annotations=READONLY_ANNOTATIONS,
+    )
+    def explain_relationships(
+        workspace: str,
+        table_or_term: str | None = None,
+        decision: str | None = None,
+    ) -> dict[str, Any]:
+        res = diag_explain_relationships(
+            workspace,
+            table_or_term=table_or_term,
+            decision=decision,
+            base_dir=base_dir,
+        )
+        if res.get("ok"):
+            tbls = _tbl_set(workspace)
+            for item in res.get("decisions", []):
+                if item.get("source_table"):
+                    tbls.add(item["source_table"])
+                if item.get("target_table"):
+                    tbls.add(item["target_table"])
+        return res
 
     # Expose session state handles for testing & inspection
     setattr(mcp, "retrieved_tables_by_workspace", retrieved_tables_by_workspace)
